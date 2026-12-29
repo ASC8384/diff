@@ -1,5 +1,6 @@
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, onBeforeUnmount } from 'vue'
+import { useFileInput } from '../composables/useFileInput.js'
 
 const props = defineProps({
   modelValue: { type: String, default: '' },
@@ -12,69 +13,19 @@ const emit = defineEmits(['update:modelValue', 'file-name', 'update:maxSizeMB'])
 const dragOver = ref(false)
 const fileInput = ref(null)
 
-// 超上限时暂存待确认的文件，渲染提示条让用户决定是否仍要载入
-const pending = ref(null) // { file, size } | null
-const limitDraft = ref(props.maxSizeMB)
+const {
+  pending, limitDraft, error, readFile, confirmPending, applyLimit,
+  cancelLoad, onInput, clear,
+} = useFileInput(props, emit)
 
-const maxBytes = computed(() =>
-  props.maxSizeMB > 0 ? props.maxSizeMB * 1024 * 1024 : Infinity
-)
+// 交换两侧或写回合并结果时，父组件也需要取消待处理文件。
+defineExpose({ cancelLoad })
+onBeforeUnmount(cancelLoad)
 
 function formatSize(bytes) {
   if (bytes < 1024) return bytes + ' B'
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB'
   return (bytes / 1024 / 1024).toFixed(1) + ' MB'
-}
-
-function onInput(e) {
-  emit('update:modelValue', e.target.value)
-}
-
-// 真正读取文件为文本
-function doRead(file) {
-  const reader = new FileReader()
-  reader.onload = () => {
-    emit('update:modelValue', String(reader.result ?? ''))
-    emit('file-name', file.name)
-  }
-  reader.readAsText(file)
-}
-
-// 载入入口：超上限则暂存待确认，否则直接读
-function readFile(file) {
-  if (!file) return
-  pending.value = null
-  if (file.size > maxBytes.value) {
-    pending.value = { file, size: file.size }
-    limitDraft.value = props.maxSizeMB
-    return
-  }
-  doRead(file)
-}
-
-// 用户点「仍要载入」：忽略上限直接读
-function confirmPending() {
-  if (!pending.value) return
-  doRead(pending.value.file)
-  pending.value = null
-}
-
-// 调整上限：若新上限已能覆盖待确认文件，则直接载入
-function applyLimit() {
-  const v = Number(limitDraft.value)
-  const next = Number.isFinite(v) && v > 0 ? v : 0
-  emit('update:maxSizeMB', next)
-  if (pending.value) {
-    const bytes = next > 0 ? next * 1024 * 1024 : Infinity
-    if (pending.value.size <= bytes) {
-      doRead(pending.value.file)
-      pending.value = null
-    }
-  }
-}
-
-function cancelPending() {
-  pending.value = null
 }
 
 function onDrop(e) {
@@ -86,12 +37,6 @@ function onDrop(e) {
 function onFileChange(e) {
   readFile(e.target.files?.[0])
   e.target.value = '' // 允许重复选择同一文件
-}
-
-function clear() {
-  emit('update:modelValue', '')
-  emit('file-name', '')
-  pending.value = null
 }
 </script>
 
@@ -125,7 +70,7 @@ function clear() {
     <!-- 超上限确认条 -->
     <div v-if="pending" class="oversize">
       <p class="oversize__msg">
-        「{{ pending.file.name }}」大小 {{ formatSize(pending.size) }}，
+        「{{ pending.name }}」大小 {{ formatSize(pending.size) }}，
         超过上限 {{ maxSizeMB }}MB。大文件可能导致页面卡顿。
       </p>
       <div class="oversize__actions">
@@ -145,9 +90,10 @@ function clear() {
         <button class="link-btn oversize__force" @click="confirmPending">
           仍要载入
         </button>
-        <button class="link-btn" @click="cancelPending">取消</button>
+        <button class="link-btn" @click="cancelLoad">取消</button>
       </div>
     </div>
+    <p v-if="error" class="input-pane__error" role="alert">{{ error }}</p>
 
     <input
       ref="fileInput"
@@ -240,6 +186,12 @@ function clear() {
 }
 .input-pane__file {
   display: none;
+}
+.input-pane__error {
+  margin: 0;
+  padding: 8px 14px;
+  color: var(--removed-fg);
+  font-size: 12.5px;
 }
 
 /* 超上限确认条 */

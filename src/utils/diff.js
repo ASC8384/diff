@@ -1,10 +1,10 @@
-import { diffLines, diffWordsWithSpace, diffArrays } from 'diff'
+import { diffWordsWithSpace, diffArrays } from 'diff'
 
 /**
  * 差异对比核心工具。
  *
  * 基于 jsdiff：
- *  - diffLines 计算行级增删
+ *  - diffArrays 按带行尾的原始行计算增删
  *  - 对成对出现的「删除块 + 新增块」逐行做字符级 diffWordsWithSpace，
  *    实现行内精确高亮
  *
@@ -12,33 +12,32 @@ import { diffLines, diffWordsWithSpace, diffArrays } from 'diff'
  *  - rows：并排视图（左右两列对齐）
  *  - inlineRows：行内统一视图（单列，带 +/- 标记）
  *
- * 另输出 hunks：把连续的非 equal 行归为一处「差异」，携带两侧原始行文本。
+ * 另输出 hunks：把连续的非 equal 行归为一处「差异」，携带两侧原始行文本（含行尾）。
  * 每行都带 hunkId 指回所属差异（equal 行为 null），供差异跳转与挑选合并使用。
  */
 
 /**
- * 根据选项对文本做预处理（仅用于比较，展示仍用原文）。
+ * 每个元素恰好是一行原文，保留 LF、CRLF 或最后一行没有换行的状态。
+ * 先拆行再归一化，这样末尾只有空格的一行即便归一化成空串也仍占一行。
  */
-function normalize(text, { ignoreCase, ignoreWhitespace }) {
-  let t = text
-  if (ignoreCase) t = t.toLowerCase()
-  if (ignoreWhitespace) {
-    // 去掉行首尾空白，并将连续空白压缩为单个空格
-    t = t
-      .split('\n')
-      .map((line) => line.trim().replace(/\s+/g, ' '))
-      .join('\n')
-  }
-  return t
+export function splitLines(text) {
+  return text.match(/[^\n]*\n|[^\n]+/g) ?? []
 }
 
-/**
- * 将一段（多行）文本切成行数组，去除末尾因 split 产生的空串。
- */
-function splitLines(value) {
-  const lines = value.split('\n')
-  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
-  return lines
+function stripLineEnding(line) {
+  return line.replace(/\r?\n$/, '')
+}
+
+// 比较键与原始行一一对应，仅用于 diff，不参与展示与合并。
+function normalize(lines, { ignoreCase, ignoreWhitespace }) {
+  if (!ignoreCase && !ignoreWhitespace) return lines
+  return lines.map((line) => {
+    let key = ignoreCase ? line.toLowerCase() : line
+    if (ignoreWhitespace) {
+      key = key.trim().replace(/\s+/g, ' ') + (line.endsWith('\n') ? '\n' : '')
+    }
+    return key
+  })
 }
 
 // 含中日韩等无空格分词的文字。diffWordsWithSpace 靠空格切词，
@@ -74,42 +73,30 @@ function tokenizeLine(line) {
   return Array.from(line)
 }
 
+// 压缩代码可能只有一行。先限制分词规模，再给 jsdiff 设置编辑距离上限。
+const CHAR_DIFF_LENGTH_LIMIT = 8192
+const CHAR_DIFF_OPTIONS = { maxEditLength: 256 }
+
 /**
  * 对一对「删除行 / 新增行」计算字符级片段。
- * 返回 { leftSegments, rightSegments }，每个片段 { value, type }。
+ * 返回 { leftSegments, rightSegments }，超过预算返回 null。
  * type: 'equal' | 'removed' | 'added'
  */
 function charDiff(oldLine, newLine) {
-  // 任一侧含 CJK 时走分词 + diffArrays，否则用基于空格的词级 diff
-  if (CJK_RE.test(oldLine) || CJK_RE.test(newLine)) {
-    return tokenDiff(oldLine, newLine)
+  if (Math.max(oldLine.length, newLine.length) > CHAR_DIFF_LENGTH_LIMIT) {
+    return null
   }
-  const parts = diffWordsWithSpace(oldLine, newLine)
-  const leftSegments = []
-  const rightSegments = []
-  for (const part of parts) {
-    if (part.added) {
-      rightSegments.push({ value: part.value, type: 'added' })
-    } else if (part.removed) {
-      leftSegments.push({ value: part.value, type: 'removed' })
-    } else {
-      leftSegments.push({ value: part.value, type: 'equal' })
-      rightSegments.push({ value: part.value, type: 'equal' })
-    }
-  }
-  return { leftSegments, rightSegments }
-}
 
-/**
- * 基于 token 数组的字符级 diff（用于 CJK 行）。
- * 把每个变更块内的 token 重新拼回字符串，减少 span 数量。
- */
-function tokenDiff(oldLine, newLine) {
-  const parts = diffArrays(tokenizeLine(oldLine), tokenizeLine(newLine))
+  const cjk = CJK_RE.test(oldLine) || CJK_RE.test(newLine)
+  const parts = cjk
+    ? diffArrays(tokenizeLine(oldLine), tokenizeLine(newLine), CHAR_DIFF_OPTIONS)
+    : diffWordsWithSpace(oldLine, newLine, CHAR_DIFF_OPTIONS)
+  if (!parts) return null
+
   const leftSegments = []
   const rightSegments = []
   for (const part of parts) {
-    const value = part.value.join('')
+    const value = cjk ? part.value.join('') : part.value
     if (part.added) {
       rightSegments.push({ value, type: 'added' })
     } else if (part.removed) {
@@ -132,7 +119,7 @@ const CHAR_DIFF_LINE_LIMIT = 5000
  * @param {string} oldText 原始文本
  * @param {string} newText 新文本
  * @param {object} options { ignoreCase, ignoreWhitespace }
- * @returns {{ rows, inlineRows, hunks, stats }}
+ * @returns {{ rows, inlineRows, hunks, rawChanges, stats }}
  */
 export function computeDiff(oldText, newText, options = {}) {
   const opts = {
@@ -140,16 +127,14 @@ export function computeDiff(oldText, newText, options = {}) {
     ignoreWhitespace: !!options.ignoreWhitespace,
   }
 
-  // 用归一化文本计算差异，但展示时映射回原始行
-  const oldNorm = normalize(oldText, opts)
-  const newNorm = normalize(newText, opts)
   const oldOrig = splitLines(oldText)
   const newOrig = splitLines(newText)
 
   // 大文本降级：跳过字符级行内高亮
-  const degraded = oldOrig.length + newOrig.length > CHAR_DIFF_LINE_LIMIT
+  const skipCharDiff = oldOrig.length + newOrig.length > CHAR_DIFF_LINE_LIMIT
+  let degraded = skipCharDiff
 
-  const changes = diffLines(oldNorm, newNorm)
+  const changes = diffArrays(normalize(oldOrig, opts), normalize(newOrig, opts))
 
   const rows = []
   const inlineRows = []
@@ -174,7 +159,7 @@ export function computeDiff(oldText, newText, options = {}) {
   // 将 changes 转成块序列，便于把相邻的 removed/added 配对
   const blocks = changes.map((c) => ({
     type: c.added ? 'added' : c.removed ? 'removed' : 'equal',
-    count: splitLines(c.value).length,
+    count: c.count,
   }))
 
   for (let i = 0; i < blocks.length; i++) {
@@ -183,11 +168,12 @@ export function computeDiff(oldText, newText, options = {}) {
     if (block.type === 'equal') {
       hunk = null // 相同行封上前一处差异
       for (let k = 0; k < block.count; k++) {
-        const left = oldOrig[oldIdx]
-        const right = newOrig[newIdx]
+        const left = stripLineEnding(oldOrig[oldIdx])
+        const right = stripLineEnding(newOrig[newIdx])
         rows.push({
           type: 'equal',
           hunkId: null,
+          rightRaw: newOrig[newIdx],
           leftNo: oldIdx + 1,
           rightNo: newIdx + 1,
           leftSegments: [{ value: left, type: 'equal' }],
@@ -216,17 +202,17 @@ export function computeDiff(oldText, newText, options = {}) {
 
       // 配对部分：逐行字符级 diff（降级时退化为整行增删）
       for (let k = 0; k < pairCount; k++) {
-        const oldLine = oldOrig[oldIdx]
-        const newLine = newOrig[newIdx]
-        const { leftSegments, rightSegments } = degraded
-          ? {
-              leftSegments: [{ value: oldLine, type: 'removed' }],
-              rightSegments: [{ value: newLine, type: 'added' }],
-            }
-          : charDiff(oldLine, newLine)
+        const oldLine = stripLineEnding(oldOrig[oldIdx])
+        const newLine = stripLineEnding(newOrig[newIdx])
+        const segments = skipCharDiff ? null : charDiff(oldLine, newLine)
+        if (!segments) degraded = true
+        const { leftSegments, rightSegments } = segments ?? {
+          leftSegments: [{ value: oldLine, type: 'removed' }],
+          rightSegments: [{ value: newLine, type: 'added' }],
+        }
         const h = openHunk()
-        h.leftLines.push(oldLine)
-        h.rightLines.push(newLine)
+        h.leftLines.push(oldOrig[oldIdx])
+        h.rightLines.push(newOrig[newIdx])
         rows.push({
           type: 'modified',
           hunkId: h.id,
@@ -257,9 +243,9 @@ export function computeDiff(oldText, newText, options = {}) {
 
       // removed 块剩余行（纯删除）
       for (let k = pairCount; k < block.count; k++) {
-        const oldLine = oldOrig[oldIdx]
+        const oldLine = stripLineEnding(oldOrig[oldIdx])
         const h = openHunk()
-        h.leftLines.push(oldLine)
+        h.leftLines.push(oldOrig[oldIdx])
         rows.push({
           type: 'removed',
           hunkId: h.id,
@@ -282,9 +268,9 @@ export function computeDiff(oldText, newText, options = {}) {
       // added 块剩余行（纯新增）
       if (pairedAdded) {
         for (let k = pairCount; k < pairedAdded.count; k++) {
-          const newLine = newOrig[newIdx]
+          const newLine = stripLineEnding(newOrig[newIdx])
           const h = openHunk()
-          h.rightLines.push(newLine)
+          h.rightLines.push(newOrig[newIdx])
           rows.push({
             type: 'added',
             hunkId: h.id,
@@ -311,9 +297,9 @@ export function computeDiff(oldText, newText, options = {}) {
     // 单独的 added 块（前面没有 removed 配对）
     if (block.type === 'added') {
       for (let k = 0; k < block.count; k++) {
-        const newLine = newOrig[newIdx]
+        const newLine = stripLineEnding(newOrig[newIdx])
         const h = openHunk()
-        h.rightLines.push(newLine)
+        h.rightLines.push(newOrig[newIdx])
         rows.push({
           type: 'added',
           hunkId: h.id,
@@ -339,6 +325,8 @@ export function computeDiff(oldText, newText, options = {}) {
     rows,
     inlineRows,
     hunks,
+    // 没有归一化时，补丁可直接复用本次行级计算。
+    rawChanges: opts.ignoreCase || opts.ignoreWhitespace ? null : changes,
     stats: {
       added: addedCount,
       removed: removedCount,

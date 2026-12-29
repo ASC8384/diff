@@ -1,85 +1,48 @@
 <script setup>
-import { ref, computed, shallowRef, watch, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import DiffInput from './DiffInput.vue'
 import DiffViewer from './DiffViewer.vue'
 import MergePanel from './MergePanel.vue'
-import { computeDiff } from '../utils/diff.js'
-import { buildPatch, parsePatchLines } from '../utils/patch.js'
-import { buildMerged, defaultChoices, countChoices } from '../utils/merge.js'
-import { load, save } from '../utils/storage.js'
+import { useTextComparison } from '../composables/useTextComparison.js'
+import { parsePatchLines } from '../utils/patch.js'
+import { defaultChoices, countChoices } from '../utils/merge.js'
+import { load, save, loadTextSnapshot, saveTextSnapshot } from '../utils/storage.js'
 import 'highlight.js/styles/github.css'
 
-const leftText = ref('')
-const rightText = ref('')
-const leftName = ref('')
-const rightName = ref('')
-
-const mode = ref('split') // 'split' | 'inline' | 'patch'
-const ignoreCase = ref(false)
-const ignoreWhitespace = ref(false)
-const highlight = ref(true)
-const live = ref(false) // 实时对比：输入/选项变化自动重算
-const picking = ref(false) // 挑选合并：逐处选边并在下方生成结果
-const maxSizeMB = ref(5) // 文件载入大小上限（MB），两侧共享
-
-const result = shallowRef(null)
-const compared = ref(false)
-
-// 每处差异的选择：{ [hunkId]: 'left' | 'right' | 'both' | 'none' }
-const choices = ref({})
-
-// 补丁文本（对比后按需生成，供补丁视图与导出复用）
-const patchText = ref('')
-const patchLines = shallowRef([])
-const copied = ref(false)
-const mergeCopied = ref(false)
-const exporting = ref(false)
+const OPTS_KEY = 'text-opts'
+const opts = load(OPTS_KEY) ?? {}
+const mode = ref(['split', 'inline', 'patch'].includes(opts.mode) ? opts.mode : 'split')
+const highlight = ref(opts.highlight !== false)
+const picking = ref(!!opts.picking)
+const maxSizeMB = ref(Number.isFinite(opts.maxSizeMB) && opts.maxSizeMB > 0 ? opts.maxSizeMB : 5)
+const leftInput = ref(null)
+const rightInput = ref(null)
 const viewerRef = ref(null)
 
-function compare() {
-  result.value = computeDiff(leftText.value, rightText.value, {
-    ignoreCase: ignoreCase.value,
-    ignoreWhitespace: ignoreWhitespace.value,
-  })
-  patchText.value = buildPatch(leftText.value, rightText.value, {
-    oldName: leftName.value || 'original',
-    newName: rightName.value || 'modified',
-  })
-  patchLines.value = parsePatchLines(patchText.value)
-  // 新一轮对比：hunk 编号已变，选择重置为默认（全部用右侧）
-  choices.value = defaultChoices(result.value.hunks)
-  compared.value = true
-}
+const {
+  leftText, rightText, leftName, rightName, ignoreCase, ignoreWhitespace, live,
+  canCompare, result, choices, stale, compareError, merged, patch,
+  compare, swap: swapTexts, applyMerged: writeMerged,
+} = useTextComparison(loadTextSnapshot() ?? {}, opts)
+
+const stats = computed(() => result.value?.stats)
+const hasChanges = computed(() => !!stats.value && !stats.value.identical)
+const patchLines = computed(() =>
+  mode.value === 'patch' && patch.value ? parsePatchLines(patch.value) : []
+)
+const patchFailed = computed(() => mode.value === 'patch' && hasChanges.value && !patch.value)
 
 function swap() {
-  ;[leftText.value, rightText.value] = [rightText.value, leftText.value]
-  ;[leftName.value, rightName.value] = [rightName.value, leftName.value]
-  if (compared.value) compare()
+  leftInput.value?.cancelLoad()
+  rightInput.value?.cancelLoad()
+  swapTexts()
 }
 
-/* ---------- 实时对比 ---------- */
-// 防抖调度，避免边输入边跑 diff 造成卡顿（大文本已在 computeDiff 内降级）
-let liveTimer = null
-function scheduleLive() {
-  clearTimeout(liveTimer)
-  liveTimer = setTimeout(() => {
-    if (canCompare.value) compare()
-    else {
-      // 两侧都清空了：退出结果态
-      compared.value = false
-      result.value = null
-      choices.value = {}
-    }
-  }, 300)
+function applyMerged() {
+  if (!merged.value) return
+  rightInput.value?.cancelLoad()
+  writeMerged()
 }
-
-// 开启实时对比、或已在实时模式下改动输入/选项时，自动重算
-watch([leftText, rightText, ignoreCase, ignoreWhitespace], () => {
-  if (live.value) scheduleLive()
-})
-watch(live, (on) => {
-  if (on && canCompare.value) compare()
-})
 
 /* ---------- 挑选合并 ---------- */
 function choose(hunkId, kind) {
@@ -97,72 +60,75 @@ function resetChoices() {
   choices.value = defaultChoices(result.value?.hunks)
 }
 
-const merged = computed(() => {
-  if (!result.value) return { text: '', lines: [] }
-  return buildMerged(result.value.rows, result.value.hunks, choices.value, {
-    // 末尾换行跟随右侧文本，与 equal 行取右侧原文的基线一致
-    trailingNewline: rightText.value.endsWith('\n'),
-  })
+const mergeCounts = computed(() => countChoices(result.value?.hunks, choices.value))
+
+/* ---------- 导出 ---------- */
+const copied = ref(false)
+const mergeCopied = ref(false)
+const exporting = ref(false)
+const actionError = ref('')
+const patchError = '补丁生成失败，请缩小文本范围后重试。'
+let copyTimer
+watch(result, () => {
+  copied.value = mergeCopied.value = false
+  actionError.value = ''
 })
+watch(choices, () => { mergeCopied.value = false })
 
-const mergeCounts = computed(() =>
-  countChoices(result.value?.hunks, choices.value)
-)
-
-async function copyMerged() {
+async function copyText(text, flag) {
+  const current = result.value
+  const selection = choices.value
+  actionError.value = ''
   try {
-    await navigator.clipboard.writeText(merged.value.text)
-    mergeCopied.value = true
-    setTimeout(() => (mergeCopied.value = false), 1600)
+    await navigator.clipboard.writeText(text)
+    if (current !== result.value || (flag === mergeCopied && selection !== choices.value)) return
+    clearTimeout(copyTimer)
+    copied.value = mergeCopied.value = false
+    flag.value = true
+    copyTimer = setTimeout(() => (flag.value = false), 1600)
   } catch {
-    /* 剪贴板不可用时静默 */
+    if (current === result.value) actionError.value = '复制失败，请允许访问剪贴板或使用下载功能。'
   }
+}
+
+function downloadText(text, type, filename) {
+  actionError.value = ''
+  const url = URL.createObjectURL(new Blob([text], { type }))
+  try {
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    a.click()
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+}
+
+function copyMerged() {
+  if (merged.value) copyText(merged.value.text, mergeCopied)
 }
 
 function downloadMerged() {
-  const blob = new Blob([merged.value.text], {
-    type: 'text/plain;charset=utf-8',
-  })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = 'merged.txt'
-  a.click()
-  URL.revokeObjectURL(url)
+  if (merged.value) downloadText(merged.value.text, 'text/plain;charset=utf-8', 'merged.txt')
 }
 
-// 把合并结果写回右侧输入框，便于基于结果继续下一轮对比（迭代消化差异）
-function applyMerged() {
-  rightText.value = merged.value.text
-  compare()
-}
-
-/* ---------- 导出 ---------- */
 function downloadPatch() {
-  if (!patchText.value) return
-  const blob = new Blob([patchText.value], { type: 'text/x-patch' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = 'changes.patch'
-  a.click()
-  URL.revokeObjectURL(url)
+  if (!hasChanges.value) return
+  if (patch.value) downloadText(patch.value, 'text/x-patch', 'changes.patch')
+  else actionError.value = patchError
 }
 
-async function copyPatch() {
-  if (!patchText.value) return
-  try {
-    await navigator.clipboard.writeText(patchText.value)
-    copied.value = true
-    setTimeout(() => (copied.value = false), 1600)
-  } catch {
-    /* 剪贴板不可用时静默 */
-  }
+function copyPatch() {
+  if (!hasChanges.value) return
+  if (patch.value) copyText(patch.value, copied)
+  else actionError.value = patchError
 }
 
 async function exportImage() {
   const node = viewerRef.value?.$el
-  if (!node) return
+  if (!node || !hasChanges.value || patchFailed.value) return
+  const current = result.value
+  actionError.value = ''
   exporting.value = true
   try {
     const { toPng } = await import('html-to-image')
@@ -174,36 +140,38 @@ async function exportImage() {
       // 故按「属性是否存在」判断而非取值。
       filter: (n) => !(n.dataset && 'exportIgnore' in n.dataset),
     })
+    if (current !== result.value) return
     const a = document.createElement('a')
     a.href = dataUrl
     a.download = 'diff.png'
     a.click()
   } catch {
-    /* 导出失败静默 */
+    if (current === result.value) actionError.value = '导出图片失败，请减少显示的行数后重试。'
   } finally {
     exporting.value = false
   }
 }
 
-const stats = computed(() => result.value?.stats)
-const canCompare = computed(
-  () => leftText.value.length > 0 || rightText.value.length > 0
-)
-
 /* ---------- 本地持久化 ---------- */
-const OPTS_KEY = 'text-opts'
+const saveFailed = ref(false)
 let saveTimer = null
 
 function persistTexts() {
-  save('text-left', leftText.value)
-  save('text-right', rightText.value)
-  save('text-names', { left: leftName.value, right: rightName.value })
+  if (saveTimer === null) return
+  clearTimeout(saveTimer)
+  saveTimer = null
+  saveFailed.value = !saveTextSnapshot({
+    leftText: leftText.value,
+    rightText: rightText.value,
+    leftName: leftName.value,
+    rightName: rightName.value,
+  })
 }
 
-// 文本防抖写入，避免每次按键都落盘
 watch([leftText, rightText, leftName, rightName], () => {
   clearTimeout(saveTimer)
   saveTimer = setTimeout(persistTexts, 300)
+  if (!canCompare.value) persistTexts()
 })
 
 // 选项/视图即时写入
@@ -223,26 +191,14 @@ watch(
 )
 
 onMounted(() => {
-  const opts = load(OPTS_KEY, null)
-  if (opts) {
-    if (['split', 'inline', 'patch'].includes(opts.mode)) mode.value = opts.mode
-    ignoreCase.value = !!opts.ignoreCase
-    ignoreWhitespace.value = !!opts.ignoreWhitespace
-    highlight.value = opts.highlight !== false
-    live.value = !!opts.live
-    picking.value = !!opts.picking
-    if (Number.isFinite(opts.maxSizeMB) && opts.maxSizeMB > 0)
-      maxSizeMB.value = opts.maxSizeMB
-  }
-  leftText.value = load('text-left', '') || ''
-  rightText.value = load('text-right', '') || ''
-  const names = load('text-names', null)
-  if (names) {
-    leftName.value = names.left || ''
-    rightName.value = names.right || ''
-  }
-  // 恢复到有内容时自动对比一次，省得用户再点
-  if (leftText.value || rightText.value) compare()
+  window.addEventListener('pagehide', persistTexts)
+  if (canCompare.value) compare()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('pagehide', persistTexts)
+  persistTexts()
+  clearTimeout(copyTimer)
 })
 </script>
 
@@ -250,6 +206,7 @@ onMounted(() => {
   <section>
     <div class="inputs">
       <DiffInput
+        ref="leftInput"
         v-model="leftText"
         label="原始内容"
         :max-size-m-b="maxSizeMB"
@@ -257,6 +214,7 @@ onMounted(() => {
         @file-name="leftName = $event"
       />
       <DiffInput
+        ref="rightInput"
         v-model="rightText"
         label="修改后内容"
         :max-size-m-b="maxSizeMB"
@@ -332,17 +290,25 @@ onMounted(() => {
       </div>
     </div>
 
-    <div v-if="compared && stats" class="result-bar">
+    <p v-if="saveFailed" class="notice" role="alert">
+      当前输入未能保存到本地。刷新后可能恢复上次保存的内容，请先复制或下载。
+    </p>
+    <p v-if="compareError" class="notice" role="alert">{{ compareError }}</p>
+    <p v-else-if="stale && !live" class="notice" role="status">
+      内容或对比选项已变更，请重新对比。
+    </p>
+
+    <div v-if="stats" class="result-bar">
       <div class="stats">
         <template v-if="stats.identical">
-          <span class="stats__pill stats__pill--same">两侧内容完全相同</span>
+          <span class="stats__pill stats__pill--same">{{ leftText === rightText ? '两侧内容完全相同' : '按当前选项未发现差异' }}</span>
         </template>
         <template v-else>
           <span class="stats__pill stats__pill--added">+{{ stats.added }} 行新增</span>
           <span class="stats__pill stats__pill--removed">−{{ stats.removed }} 行删除</span>
         </template>
         <span v-if="stats.degraded" class="stats__note">
-          内容较大，已跳过行内字符级高亮
+          内容较大或差异较多，部分行已跳过字符级高亮
         </span>
       </div>
 
@@ -351,14 +317,18 @@ onMounted(() => {
         <button class="btn btn--sm" @click="copyPatch">
           {{ copied ? '已复制' : '复制补丁' }}
         </button>
-        <button class="btn btn--sm" :disabled="exporting" @click="exportImage">
+        <button class="btn btn--sm" :disabled="exporting || patchFailed" @click="exportImage">
           {{ exporting ? '导出中…' : '导出图片' }}
         </button>
       </div>
     </div>
 
+    <p v-if="patchFailed || actionError" class="notice" role="alert">
+      {{ patchFailed ? patchError : actionError }}
+    </p>
+
     <DiffViewer
-      v-if="compared && stats && !stats.identical"
+      v-if="hasChanges && !patchFailed"
       ref="viewerRef"
       :rows="result.rows"
       :inline-rows="result.inlineRows"
@@ -373,7 +343,7 @@ onMounted(() => {
     />
 
     <MergePanel
-      v-if="picking && compared && stats && !stats.identical"
+      v-if="picking && merged"
       :lines="merged.lines"
       :text="merged.text"
       :counts="mergeCounts"
@@ -487,6 +457,11 @@ onMounted(() => {
 .view-switch__btn--active {
   background: var(--primary-soft);
   color: var(--primary);
+}
+.notice {
+  color: var(--warn-fg);
+  font-size: 13px;
+  margin: 12px 0;
 }
 .result-bar {
   display: flex;

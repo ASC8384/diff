@@ -36,21 +36,32 @@ export function defaultChoices(hunks = []) {
  * @param {Array} rows computeDiff 产出的并排行
  * @param {Array} hunks computeDiff 产出的差异块
  * @param {Record<number, string>} choices { [hunkId]: 'left'|'right'|'both'|'none' }
- * @param {object} options { trailingNewline } 结果是否以换行结尾
  * @returns {{ text: string, lines: Array<{ text: string, from: string }> }}
  *          lines 的 from 为 'equal' | 'left' | 'right'，供面板着色
  */
-export function buildMerged(rows = [], hunks = [], choices = {}, options = {}) {
-  const trailingNewline = options.trailingNewline !== false
+export function buildMerged(rows = [], hunks = [], choices = {}) {
   const byId = new Map(hunks.map((h) => [h.id, h]))
   const lines = []
+  const chunks = []
+  let separator = '\n'
+
+  function append(raw, from) {
+    // 选「两者」且左块末行没有换行时，只在两块之间补一个相邻行使用的行尾。
+    const ending = raw.endsWith('\r\n') ? '\r\n' : raw.endsWith('\n') ? '\n' : ''
+    if (ending) separator = ending
+    if (chunks.length && !chunks[chunks.length - 1].endsWith('\n')) {
+      chunks.push(separator)
+    }
+    chunks.push(raw)
+    lines.push({ text: raw.slice(0, raw.length - ending.length), from })
+  }
 
   let i = 0
   while (i < rows.length) {
     const row = rows[i]
 
     if (row.hunkId == null) {
-      lines.push({ text: row.rightSegments?.[0]?.value ?? '', from: 'equal' })
+      append(row.rightRaw, 'equal')
       i++
       continue
     }
@@ -60,22 +71,17 @@ export function buildMerged(rows = [], hunks = [], choices = {}, options = {}) {
     const choice = choices[id] || DEFAULT_CHOICE
     if (hunk) {
       if (choice === 'left' || choice === 'both') {
-        for (const text of hunk.leftLines) lines.push({ text, from: 'left' })
+        for (const line of hunk.leftLines) append(line, 'left')
       }
       if (choice === 'right' || choice === 'both') {
-        for (const text of hunk.rightLines) lines.push({ text, from: 'right' })
+        for (const line of hunk.rightLines) append(line, 'right')
       }
     }
     // 跳过该 hunk 的其余行（整块已一次性输出）
     while (i < rows.length && rows[i].hunkId === id) i++
   }
 
-  const text =
-    lines.length === 0
-      ? ''
-      : lines.map((l) => l.text).join('\n') + (trailingNewline ? '\n' : '')
-
-  return { text, lines }
+  return { text: chunks.join(''), lines }
 }
 
 /**

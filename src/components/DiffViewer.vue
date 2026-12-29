@@ -2,6 +2,7 @@
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import hljs from 'highlight.js/lib/common'
 import PickBar from './PickBar.vue'
+import { adjacentHunk, canUseShortcut } from '../utils/shortcuts.js'
 
 const props = defineProps({
   rows: { type: Array, default: () => [] },
@@ -18,13 +19,15 @@ const props = defineProps({
 const emit = defineEmits(['choose', 'bulk'])
 
 const CONTEXT = 3 // 折叠时变更块上下各保留的行数
+const PAGE_SIZE = 1000
+const HIGHLIGHT_LIMIT = 8192
 
 // 对单个片段文本做语法高亮，返回 HTML 字符串。
 // 语言用 detectedLanguage 统一确定：整份内容只检测一次，避免逐片段
 // highlightAuto 造成「同一文件每行各猜一种语言、颜色乱跳」且缓慢。
 function renderSegment(seg) {
   const value = seg.value ?? ''
-  if (!props.highlight || value === '') {
+  if (!props.highlight || value === '' || value.length > HIGHLIGHT_LIMIT) {
     return escapeHtml(value)
   }
   const lang = detectedLanguage.value
@@ -58,10 +61,14 @@ const detectedLanguage = computed(() => {
   // 优先用并排行的右侧原文（新内容），回退到行内行
   const source = props.rows.length ? props.rows : props.inlineRows
   const sample = []
+  let remaining = HIGHLIGHT_LIMIT
   for (const row of source) {
     const segs = row.rightSegments || row.leftSegments || row.segments
-    if (segs) sample.push(segs.map((s) => s.value ?? '').join(''))
-    if (sample.length >= 400) break // 采样上限，超大文件不必全量检测
+    if (!segs) continue
+    const line = segs.map((s) => s.value ?? '').join('').slice(0, remaining)
+    sample.push(line)
+    remaining -= line.length
+    if (!remaining || sample.length >= 400) break
   }
   const text = sample.join('\n').trim()
   if (!text) return ''
@@ -93,14 +100,7 @@ const collapsed = ref(true)
 // 记录被用户手动展开的折叠块 id
 const expanded = ref(new Set())
 
-// 每次输入变化（新一轮对比）重置折叠展开状态与跳转位置
-watch(
-  () => [props.rows, props.inlineRows],
-  () => {
-    expanded.value = new Set()
-    currentHunk.value = -1
-  }
-)
+watch(() => props.rows, () => { expanded.value = new Set() })
 
 // 把行列表按连续 equal 段折叠，产出显示项：
 // { kind: 'row', row, index } 或 { kind: 'fold', id, count }
@@ -141,13 +141,37 @@ function expandFold(id) {
   const s = new Set(expanded.value)
   s.add(id)
   expanded.value = s
+  // 展开可能把已定位的差异挤到下一页，不能再用快捷键修改它。
+  if (currentHunk.value >= 0 && !pageItems.value.some(item => item.row?.hunkId === currentHunk.value)) {
+    clearNavigation()
+  }
 }
 
 const displaySplit = computed(() => foldList(props.rows))
 const displayInline = computed(() => foldList(props.inlineRows))
-const activeDisplay = computed(() =>
-  props.mode === 'inline' ? displayInline.value : displaySplit.value
-)
+const activeDisplay = computed(() => {
+  if (props.mode === 'patch') return props.patchLines
+  return props.mode === 'inline' ? displayInline.value : displaySplit.value
+})
+
+// 分页只限制展示节点数，合并与补丁下载始终使用全部数据。
+const page = ref(0)
+const pageCount = computed(() => Math.ceil(activeDisplay.value.length / PAGE_SIZE))
+const pageItems = computed(() => {
+  const start = page.value * PAGE_SIZE
+  return activeDisplay.value.slice(start, start + PAGE_SIZE)
+})
+watch([() => props.mode, () => props.rows, collapsed], () => changePage(0))
+
+function changePage(index) {
+  page.value = index
+  clearNavigation()
+}
+
+function clearNavigation() {
+  currentHunk.value = -1
+  flashId.value = -1
+}
 
 /* ---------- 差异跳转 ---------- */
 // 显示下标 → hunkId（仅每个 hunk 首次出现的显示项有值），
@@ -156,7 +180,7 @@ const activeDisplay = computed(() =>
 const hunkAt = computed(() => {
   const map = new Map()
   const seen = new Set()
-  activeDisplay.value.forEach((item, idx) => {
+  pageItems.value.forEach((item, idx) => {
     if (item.kind !== 'row') return
     const id = item.row.hunkId
     if (id == null || seen.has(id)) return
@@ -171,10 +195,12 @@ const currentHunk = ref(-1)
 const flashId = ref(-1)
 const rootEl = ref(null)
 
-function goHunk(n) {
-  const count = hunkCount.value
-  if (!count) return
-  const idx = ((n % count) + count) % count
+function goHunk(step) {
+  const idx = adjacentHunk(currentHunk.value, step, hunkCount.value)
+  if (idx < 0) return
+  const offset = activeDisplay.value.findIndex((item) => item.row?.hunkId === idx)
+  if (offset < 0) return
+  page.value = Math.floor(offset / PAGE_SIZE)
   currentHunk.value = idx
   nextTick(() => {
     const el = rootEl.value?.querySelector('#diff-hunk-' + idx)
@@ -193,13 +219,13 @@ function choiceOf(id) {
 }
 
 function onKey(e) {
-  if (!e.altKey || props.mode === 'patch') return
+  if (props.mode === 'patch' || !canUseShortcut(e, rootEl.value)) return
   if (e.key === 'ArrowDown') {
     e.preventDefault()
-    goHunk(currentHunk.value + 1)
+    goHunk(1)
   } else if (e.key === 'ArrowUp') {
     e.preventDefault()
-    goHunk(currentHunk.value - 1)
+    goHunk(-1)
   } else if (
     props.picking &&
     (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
@@ -224,6 +250,16 @@ const hasContent = computed(
 
 <template>
   <div class="viewer" v-if="hasContent" ref="rootEl">
+    <div v-if="pageCount > 1" class="viewer__pages" data-export-ignore>
+      <button type="button" class="viewer__tool" :disabled="page === 0" @click="changePage(page - 1)">
+        上一页
+      </button>
+      <span aria-live="polite">第 {{ page + 1 }} / {{ pageCount }} 页</span>
+      <button type="button" class="viewer__tool" :disabled="page + 1 === pageCount" @click="changePage(page + 1)">
+        下一页
+      </button>
+      <span>图片仅导出本页，合并和补丁包含全部内容。</span>
+    </div>
     <!-- 结果区工具条：折叠开关 + 批量选取 + 差异跳转（补丁视图下隐藏）。
          data-export-ignore：导出图片时整条工具条不入图。 -->
     <div class="viewer__bar" v-if="mode !== 'patch'" data-export-ignore>
@@ -249,7 +285,7 @@ const hasContent = computed(
           class="viewer__tool"
           type="button"
           title="上一处差异 (Alt+↑)"
-          @click="goHunk(currentHunk - 1)"
+          @click="goHunk(-1)"
         >
           ↑
         </button>
@@ -260,7 +296,7 @@ const hasContent = computed(
           class="viewer__tool"
           type="button"
           title="下一处差异 (Alt+↓)"
-          @click="goHunk(currentHunk + 1)"
+          @click="goHunk(1)"
         >
           ↓
         </button>
@@ -276,7 +312,7 @@ const hasContent = computed(
         <col class="col-code" />
       </colgroup>
       <tbody>
-        <template v-for="(item, i) in displaySplit" :key="'s' + i">
+        <template v-for="(item, i) in pageItems" :key="'s' + i">
           <tr v-if="item.kind === 'fold'" class="fold-row">
             <td class="fold-cell" colspan="4" @click="expandFold(item.id)">
               <span class="fold-cell__text">
@@ -345,7 +381,7 @@ const hasContent = computed(
         <col class="col-code" />
       </colgroup>
       <tbody>
-        <template v-for="(item, i) in displayInline" :key="'i' + i">
+        <template v-for="(item, i) in pageItems" :key="'i' + i">
           <tr v-if="item.kind === 'fold'" class="fold-row">
             <td class="fold-cell" colspan="4" @click="expandFold(item.id)">
               <span class="fold-cell__text">
@@ -397,7 +433,7 @@ const hasContent = computed(
     <!-- 补丁视图（unified diff） -->
     <div v-else class="patch">
       <div
-        v-for="(line, i) in patchLines"
+        v-for="(line, i) in pageItems"
         :key="'p' + i"
         class="patch__line"
         :class="'patch__line--' + line.type"
@@ -413,6 +449,20 @@ const hasContent = computed(
   border-radius: var(--radius);
   overflow: auto;
   box-shadow: var(--shadow-sm);
+}
+.viewer__pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+.viewer__pages button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 .viewer__bar {
   position: sticky;
